@@ -1,0 +1,159 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{utf8}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows, positioning}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,      
+    urlcolor=cyan,
+    pdftitle={FlipkartGrid SmartVision Technical Report},
+}
+
+\title{\textbf{FlipkartGrid SmartVision: Automated Warehouse Product Quality Inspection \& Inventory Vision Platform}\\[0.5em]\large Technical Design Report \& Interview Preparation Guide}
+\author{\textbf{Robotics \& Computer Vision Engineering Team}}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Automated fulfillment centers demand high-throughput, error-free quality inspection and inventory monitoring systems. Manual verification of item counts, expiration dates, Maximum Retail Price (MRP), and perishable produce freshness is slow, costly, and error-prone. This report presents \textbf{FlipkartGrid SmartVision}, an integrated computer vision and artificial intelligence framework developed for the Flipkart GRiD Robotics Track. SmartVision incorporates fine-tuned YOLO object detection networks, an adaptive multimodal frame reduction algorithm for video inventory tracking, a hybrid vision-LLM pipeline (PaddleOCR + Google Gemini 1.5 Flash) for packaging label extraction, and classical OpenCV spatial-color algorithms (GrabCut, HSV color segmentation) for produce freshness grading. All modules are backed by a MongoDB Atlas database engine and an interactive Gradio web interface.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Introduction \& Industrial Context}
+Modern e-commerce warehouses handle hundreds of thousands of distinct SKUs daily. To maintain operational speed and prevent defective or expired items from reaching consumers, automated vision systems must solve three critical tasks:
+\begin{enumerate}
+    \item \textbf{Brand Recognition \& Item Counting}: Quantifying static and moving package items in inventory visual feeds without double-counting.
+    \item \textbf{Produce Freshness Inspection}: Non-destructive freshness grading and shelf-life prediction for fresh produce (fruits and vegetables).
+    \item \textbf{Package Label Optical Character Recognition (OCR)}: Robust parsing of small, noisy label print containing Manufacturing Date (MFG), Expiration Date (EXP), and MRP.
+\end{enumerate}
+
+\textbf{FlipkartGrid SmartVision} addresses these requirements through a modular software architecture combining state-of-the-art deep learning, classical computer vision, cloud database management, and Large Language Model (LLM) reasoning.
+
+---
+
+\section{System Architecture \& Workflow}
+The platform is organized into five interconnected layers, illustrated in Figure~\ref{fig:architecture}.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=1.5cm, auto]
+    \node [rectangle, draw, fill=blue!10, text width=8cm, text centered, rounded corners, minimum height=1cm] (ui) {Gradio Interactive Interface (\texttt{main.py})};
+    \node [rectangle, draw, fill=orange!10, text width=3.5cm, text centered, rounded corners, minimum height=1.2cm, below left=1cm and 0.5cm of ui] (brand) {Brand Recognition\\(\texttt{kitkat\_s.pt})};
+    \node [rectangle, draw, fill=green!10, text width=3.5cm, text centered, rounded corners, minimum height=1.2cm, below=1cm of ui] (fresh) {Produce Freshness\\(YOLO + GrabCut + HSV)};
+    \node [rectangle, draw, fill=red!10, text width=3.5cm, text centered, rounded corners, minimum height=1.2cm, below right=1cm and 0.5cm of ui] (ocr) {Package OCR\\(PaddleOCR + Gemini)};
+    \node [rectangle, draw, fill=gray!20, text width=8cm, text centered, rounded corners, minimum height=1cm, below=3.5cm of ui] (db) {MongoDB Atlas Cloud Database (\texttt{Database/mongo.py})};
+
+    \draw [->, thick] (ui) -- (brand);
+    \draw [->, thick] (ui) -- (fresh);
+    \draw [->, thick] (ui) -- (ocr);
+    \draw [->, thick] (brand) -- (db);
+    \draw [->, thick] (fresh) -- (db);
+    \draw [->, thick] (ocr) -- (db);
+\end{tikzpicture}
+\caption{Overall Architecture of FlipkartGrid SmartVision System.}
+\label{fig:architecture}
+\end{figure}
+
+---
+
+\section{Subsystem Engineering}
+
+\subsection{Brand Recognition \& Inventory Quantification}
+
+\subsubsection{Static Image Pipeline}
+In static image mode (\texttt{Brand\_Count\_Img.py}), the system processes single BGR images through pre-processing and YOLO inference:
+\begin{equation}
+I_{enhanced}(x, y) = \text{saturate\_cast}(\alpha \cdot I(x, y) + \beta)
+\end{equation}
+where $\alpha = 1.65$ controls contrast and $\beta = 1.75$ adjusts brightness. Detected items above confidence threshold $\tau = 0.5$ are aggregated to produce item counts and average confidence scores. Database writes are handled asynchronously via \texttt{threading.Thread}.
+
+\subsubsection{Dynamic Video Frame Reduction Algorithm}
+To process video streams efficiently, SmartVision implements a 2-stage pipeline:
+\begin{enumerate}
+    \item \textbf{Multimodal Keyframe Selection}: Video stream frames are evaluated using an importance score $S(i)$:
+    \begin{equation}
+    S(i) = w_{scene} \cdot \hat{\Delta}_{scene}(i) + w_{motion} \cdot \hat{\Delta}_{motion}(i) + w_{color} \cdot \hat{\Delta}_{color}(i)
+    \end{equation}
+    where $w_{scene} = 0.5, w_{motion} = 0.3, w_{color} = 0.2$.
+    
+    The components represent normalized metrics:
+    \begin{itemize}
+        \item \textbf{Scene Difference}: $\Delta_{scene}(i) = \frac{1}{W \times H} \sum_{x,y} |G_i(x,y) - G_{i-1}(x,y)|$
+        \item \textbf{Motion Difference}: $\Delta_{motion}(i) = \frac{1}{W \times H} \sum_{x,y} |G_i(x,y) - G_{i-2}(x,y)|$
+        \item \textbf{Color Variance}: $\Delta_{color}(i) = \|\mathbf{h}_i - \bar{\mathbf{h}}\|_2$ (3D $8 \times 8 \times 8$ RGB histogram distance)
+    \end{itemize}
+    
+    \item \textbf{IoU Box Tracking \& Smoothing}:
+    Bounding boxes are tracked across keyframes using Intersection over Union (IoU):
+    \begin{equation}
+    \text{IoU}(B_1, B_2) = \frac{\text{Area}(B_1 \cap B_2)}{\text{Area}(B_1 \cup B_2)} > 0.5
+    \end{equation}
+    Coordinates are smoothed over a 10-frame sliding window moving average, and inventory counts are confirmed only if an item is detected in $>10\%$ of video keyframes.
+\end{enumerate}
+
+---
+
+\subsection{Produce Freshness \& Quality Grading}
+The produce freshness engine combines deep object detection (\texttt{freshness.pt}) covering 20 fresh/rotten classes with ROI-specific color analysis:
+
+\begin{enumerate}
+    \item \textbf{Background Removal (GrabCut)}: \texttt{cv2.grabCut} separates fruit pixels from surrounding background clutter.
+    \item \textbf{HSV Thresholding}: Converted HSV ROI pixels are filtered:
+    \begin{itemize}
+        \item Dark decay mask: $H \in [0, 180], S \in [0, 255], V \in [30, 100]$
+        \item Stale brown mask: $H \in [10, 20], S \in [50, 200], V \in [100, 255]$
+    \end{itemize}
+    \item \textbf{Morphological Filtering}: Closing ($\bullet$) and Opening ($\circ$) operations refine binary masks using a $5 \times 5$ kernel.
+    \item \textbf{Freshness Scoring}: Dark pixel ratios determine score $S \in [0, 10]$, mapping produce to shelf-life windows ($2-7$ days, $7-10$ days, $>10$ days) and eatability recommendations.
+\end{enumerate}
+
+---
+
+\subsection{Automated Packaging OCR \& LLM Extraction}
+Package label parsing combines localized vision with LLM natural language understanding:
+\begin{enumerate}
+    \item \textbf{Text Region Proposal}: YOLO network (\texttt{Weights/OCR.pt}) localizes label regions.
+    \item \textbf{OCR Extraction}: PaddleOCR extracts raw text strings from bounding crops.
+    \item \textbf{LLM Context Correction}: Google Gemini 1.5 Flash parses noisy text to extract Manufacturing Date, Expiration Date, and MRP.
+    \item \textbf{Date Verification \& Fallback}: Automatically swaps inverted dates ($\text{EXP} < \text{MFG}$) and offers an interactive global scanning fallback trigger if initial parsing fails.
+\end{enumerate}
+
+---
+
+\section{Database Architecture \& Cloud Synchronization}
+The backend interfaces with MongoDB Atlas (\texttt{FlipkartGrid\_DB}) across three core collections: \texttt{brand\_recognition}, \texttt{ocr}, and \texttt{freshness}. Performance indexes are established on \texttt{brand}, \texttt{expiry\_date}, and \texttt{produce}. Analytical aggregation pipelines enable real-time tracking of item trends over selectable historical windows.
+
+---
+
+\section{Deep Technical Interview Q\&A}
+
+\subsection*{Q1: Why separate static image and dynamic video processing pipelines?}
+\textbf{Answer}: Static image processing prioritizes high single-frame precision and instant visualization. Dynamic video feeds present temporal redundancy—evaluating every raw video frame through deep neural networks causes throughput latency. Our dynamic pipeline introduces a 100-frame keyframe reduction algorithm (based on scene change, motion, and color distance) combined with IoU tracking and persistence filtering, achieving real-time throughput while eliminating duplicate counts.
+
+\subsection*{Q2: How does the frame reduction scoring function prevent information loss?}
+\textbf{Answer}: The scoring equation $S(i) = 0.5 \hat{\Delta}_{scene} + 0.3 \hat{\Delta}_{motion} + 0.2 \hat{\Delta}_{color}$ balances visual transitions. Scene changes capture camera shifts or item introductions, motion magnitudes identify moving items, and color histogram distances flag lighting/color variations. Segmenting the video into equal intervals and choosing $\max S(i)$ guarantees uniform temporal sampling while capturing peak information frames.
+
+\subsection*{Q3: Why combine PaddleOCR with Google Gemini LLM instead of using standalone OCR?}
+\textbf{Answer}: Standalone OCR engines struggle with industrial packaging due to surface curvature, reflections, non-standard date formats, and background noise. PaddleOCR provides fast spatial text detection, while Gemini 1.5 Flash applies domain semantics to clean noisy strings, infer missing separators, convert dates to \texttt{dd/mm/yyyy}, and validate logical constraints ($\text{EXP} > \text{MFG}$).
+
+---
+
+\section{Conclusion}
+\textbf{FlipkartGrid SmartVision} demonstrates an integrated, end-to-end solution for automated warehouse inspection. By combining YOLO deep detection networks, classical OpenCV spatial segmentation, hybrid OCR-LLM label understanding, and cloud database indexing, the system offers high accuracy, scalability, and real-time operational efficiency.
+
+\end{document}

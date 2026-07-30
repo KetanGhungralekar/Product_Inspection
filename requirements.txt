@@ -1,0 +1,16 @@
+gradio
+matplotlib
+numpy
+opencv_contrib_python
+opencv_python
+opencv_python_headless
+paddleocr
+paddlepaddle 
+pandas
+Pillow
+protobuf
+pymongo
+scikit_learn
+scipy
+ultralytics
+google-generativeai
